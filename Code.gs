@@ -1,6 +1,7 @@
 /**
  * HAPIA Office | backend sinkronisasi di Google Sheet + Google Drive milik organisasi.
  * Cara pakai: Google Sheet BARU > Ekstensi > Apps Script > tempel seluruh kode ini > Simpan.
+ * (Boleh juga dari script.google.com sebagai proyek baru; Sheet data dibuat otomatis.)
  * Terapkan > Deployment baru > Aplikasi web > Jalankan sebagai: Saya, Akses: Siapa saja. Salin URL /exec.
  */
 var CHUNK = 45000;   // batas aman karakter per sel Sheet
@@ -13,11 +14,19 @@ var FLOWS = {        // [peran yang memegang, label tindakan]. Harus sama dengan
 var ROLES = ['kadep','sekretaris','ketua','bendahara','pembina','pdd'];
 var ROMAN = ['I','II','III','IV','V','VI','VII','VIII','IX','X','XI','XII'];
 
-function setup() { ss_(); folder_(); }   // jalankan sekali untuk memberi izin Sheet dan Drive
+function setup() {   // jalankan sekali untuk memberi izin; hasil tiap langkah tampil di Log eksekusi
+  try { Logger.log('Sheet OK: ' + ss_().getUrl()); } catch (e) { Logger.log('Sheet GAGAL: ' + e.message); }
+  try { Logger.log('Drive OK: ' + folder_().getUrl()); } catch (e) { Logger.log('Drive GAGAL: ' + e.message); }
+}
 function P_() { return PropertiesService.getScriptProperties(); }
 function kode_() { return P_().getProperty('kode') || ''; }
 function out_(o) { return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON); }
-function ss_() { var s = SpreadsheetApp.getActiveSpreadsheet(); if (!s) throw new Error('Skrip harus dibuat dari dalam Google Sheet'); return s; }
+function ss_() {   // memakai Sheet tempat skrip ditempel; bila skrip berdiri sendiri, membuat Sheet baru otomatis
+  var s = SpreadsheetApp.getActiveSpreadsheet(); if (s) return s;
+  var id = P_().getProperty('sid');
+  if (id) { try { return SpreadsheetApp.openById(id); } catch (e) {} }
+  s = SpreadsheetApp.create('HAPIA Office Data'); P_().setProperty('sid', s.getId()); return s;
+}
 function sheet_(n, head) { var s = ss_().getSheetByName(n); if (!s) { s = ss_().insertSheet(n); if (head) s.appendRow(head); } return s; }
 function folder_() { var id = P_().getProperty('folder'); if (id) { try { return DriveApp.getFolderById(id); } catch (e) {} } var f = DriveApp.createFolder('HAPIA Office Berkas'); P_().setProperty('folder', f.getId()); return f; }
 function eq_(a, b) { a = String(a); b = String(b); if (a.length !== b.length) return false; var r = 0; for (var i = 0; i < a.length; i++) r |= a.charCodeAt(i) ^ b.charCodeAt(i); return r === 0; }
