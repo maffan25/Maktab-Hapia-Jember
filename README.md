@@ -1,6 +1,20 @@
 # HAPIA Office
-PWA administrasi HAPIA Jember: surat, anggaran, media publikasi (PDD), proker. Statis, tanpa build; backend Supabase.
-1. Buat proyek di supabase.com, jalankan `supabase.sql` di SQL Editor. Authentication → Providers → Email: matikan "Confirm email" agar pendaftaran langsung aktif.
-2. Isi `config.js` dengan Project URL dan anon key.
-3. Push ke GitHub, impor ke Vercel (Framework: Other, tanpa build command).
-4. Semua orang mendaftar sebagai Kepala Departemen. Ubah peran di Table Editor → profiles → kolom `role` (ketua, sekretaris, bendahara, pembina, pdd). Mulai dari akun Ketua Umum.
+PWA administrasi HAPIA Jember: surat (24 template), anggaran, media publikasi (PDD), proker.
+Statis tanpa build. Data disimpan di Google Sheet dan Google Drive milik organisasi lewat Apps Script (`Code.gs`).
+
+## Pasang (sekali, sekitar 5 menit)
+1. Buka sheets.new, beri nama bebas. Menu Ekstensi > Apps Script, hapus isinya, tempel seluruh `Code.gs`, Simpan.
+2. Jalankan fungsi `setup` sekali dan izinkan akses Sheet dan Drive.
+3. Terapkan > Deployment baru > Aplikasi web. Jalankan sebagai: Saya. Akses: Siapa saja. Salin URL berakhiran `/exec`.
+   Setiap kali `Code.gs` diubah, buat Deployment baru versi terbaru.
+4. Unggah folder ini ke GitHub, impor ke Vercel (Framework: Other, tanpa build command).
+5. Buka aplikasi: tempel URL `/exec` dan buat kode organisasi (min. 6 karakter). Lalu Daftar. **Akun pertama otomatis menjadi Ketua Umum.**
+6. Pengurus lain: buka tautan sambung atau pindai QR dari ikon status sinkronisasi di header, lalu daftar dengan nama dan PIN sendiri.
+   Ketua Umum mengatur peran (Sekretaris, Bendahara, Pembina, PDD) di menu Pengguna.
+Opsional: isi `ENDPOINT` di `config.js` agar URL tidak perlu ditempel di tiap perangkat.
+
+## Cara kerja sinkronisasi
+- Lokal dulu: semua perubahan tersimpan di perangkat dan masuk antrean. Antrean dikirim otomatis saat online (cek tiap 20 detik, saat aplikasi dibuka kembali, dan saat koneksi pulih).
+- Server (Apps Script) memvalidasi giliran peran, memberi nomor surat berurutan, dan menyimpan ke sheet `Reqs`, `Users`, dan folder Drive "HAPIA Office Berkas".
+- Kepala Departemen hanya menerima pengajuannya sendiri; peran lain menerima semua.
+- Jika `FLOWS` di `Code.gs` diubah, ubah juga `FLOWS` di `app.js`.

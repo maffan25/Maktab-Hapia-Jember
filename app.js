@@ -1,8 +1,5 @@
-import {SUPABASE_URL,SUPABASE_KEY} from './config.js';
-import {createClient} from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/+esm';
-import {TEMPLATES,GROUPS,inCols,letter,esc,fmtDate,fmtDay,rupiah,nomor} from './templates.js';
-
-const sb=createClient(SUPABASE_URL,SUPABASE_KEY);
+import {TEMPLATES,GROUPS,inCols,letter,esc,fmtDate,fmtDay,rupiah} from './templates.js';
+import {db,state,onChange,cfg,connect,login,register,logout,joinLink,readJoinLink,optimistic,queue,flush,start,setRole,upload,fileUrl} from './sync.js';
 const $=(s,r=document)=>r.querySelector(s),$$=(s,r=document)=>[...r.querySelectorAll(s)];
 const ROLE={kadep:'Kepala Departemen',sekretaris:'Sekretaris',ketua:'Ketua Umum',bendahara:'Bendahara',pembina:'Pembina',pdd:'PDD'};
 const TYPE={surat:'Surat',anggaran:'Anggaran dana',media:'Media publikasi',proker:'Proker / acara'};
@@ -24,46 +21,71 @@ const FORMS={
 let me,reqs=[],names={ketua:'Ketua Umum',bendahara:'Bendahara',sekretaris:'Sekretaris'},fresh=null,filter='semua';
 const toast=m=>{const t=$('#toast');t.textContent=m;t.classList.add('on');setTimeout(()=>t.classList.remove('on'),2600)};
 const holder=r=>r.status==='proses'?FLOWS[r.type][r.step][0]:null;
-const chip=r=>`<span class="chip ${r.status}">${r.status==='proses'?'Di meja '+ROLE[holder(r)]:r.status==='selesai'?'Selesai':'Ditolak'}</span>`;
+const chip=r=>r._p?'<span class="chip">Menunggu sinkron</span>':`<span class="chip ${r.status}">${r.status==='proses'?'Di meja '+ROLE[holder(r)]:r.status==='selesai'?'Selesai':'Ditolak'}</span>`;
 const ctx=()=>({ketua:names.ketua,bendahara:names.bendahara,sekretaris:names.sekretaris});
-addEventListener('online',()=>{document.body.classList.remove('offline');loadAll().then(route)});
+addEventListener('online',()=>document.body.classList.remove('offline'));
 addEventListener('offline',()=>document.body.classList.add('offline'));
 
-/* ---------- data ---------- */
-async function loadAll(){
- const [a,b]=await Promise.all([sb.from('requests').select('*').order('created_at',{ascending:false}),sb.from('profiles').select('name,role').in('role',['ketua','bendahara','sekretaris'])]);
- if(a.data)reqs=a.data;(b.data||[]).forEach(p=>names[p.role]=p.name);
-}
-function subscribe(){sb.channel('rq').on('postgres_changes',{event:'*',schema:'public',table:'requests'},async()=>{await loadAll();if(!$('textarea:focus,input:focus'))route()}).subscribe()}
+/* ---------- data dan sinkronisasi ---------- */
+const SYT={off:'Offline',wait:'Menunggu',busy:'Sinkron…',ok:'Tersinkron',err:'Gagal',kode:'Kode salah',akun:'Akun ditolak'};
+function refresh(){const D=db();me=D.me?{id:D.me.id,name:D.me.nama,dept:D.me.dept,role:D.me.role}:null;
+ reqs=D.reqs.slice().sort((x,y)=>new Date(y.created_at)-new Date(x.created_at));D.users.forEach(u=>{if(names[u.role])names[u.role]=u.nama})}
+const pill=()=>{const b=$('#sync');if(b){b.dataset.st=state.st;$('.sy-t',b).textContent=SYT[state.st]+(db().out.length?` (${db().out.length})`:'')}};
+let lastSig='';
+onChange(()=>{refresh();pill();const D=db(),sig=JSON.stringify([D.ts,D.out.length,D.users.length,D.reqs.map(r=>r.id+r.step+r.status+(r._p?1:0))]);
+ if(sig===lastSig)return;lastSig=sig;if($('#v')&&!location.hash.startsWith('#/baru')&&!$('textarea:focus,input:focus,select:focus'))route(true)});
+addEventListener('hapia:err',e=>toast(e.detail));
 
-/* ---------- auth & shell ---------- */
-function authView(msg=''){
- document.body.innerHTML=`<div class="auth"><img src="logo.png" alt=""><h1>HAPIA Office</h1><p class="lead" style="text-align:center">Administrasi HAPIA Cabang Jember</p>
- <form id="af"><label class="f" id="nm" hidden><span>Nama lengkap</span><input name="name"></label><label class="f" id="dp" hidden><span>Departemen / jabatan</span><input name="dept" placeholder="mis. Departemen Dakwah"></label>
- <label class="f"><span>Email</span><input name="email" type="email" required autocomplete="email"></label><label class="f"><span>Kata sandi</span><input name="pw" type="password" minlength="6" required autocomplete="current-password"></label>
- <button class="btn" id="go">Masuk</button><button class="btn ghost" type="button" id="sw">Belum punya akun? Daftar</button><p id="am" class="lead">${msg}</p></form></div><div id="toast"></div>`;
- let reg=false;$('#sw').onclick=()=>{reg=!reg;$('#nm').hidden=$('#dp').hidden=!reg;$('#go').textContent=reg?'Daftar':'Masuk';$('#sw').textContent=reg?'Sudah punya akun? Masuk':'Belum punya akun? Daftar'};
- $('#af').onsubmit=async e=>{e.preventDefault();const f=Object.fromEntries(new FormData(e.target));
-  const {error}=reg?await sb.auth.signUp({email:f.email,password:f.pw,options:{data:{name:f.name,dept:f.dept}}}):await sb.auth.signInWithPassword({email:f.email,password:f.pw});
-  if(error)return $('#am').textContent=error.message;reg?$('#am').textContent='Akun dibuat. Jika diminta, cek email untuk konfirmasi, lalu masuk.':boot()};
+/* ---------- masuk dan kerangka ---------- */
+function authView(note=''){
+ const c=cfg(),conn=!c.ep||!c.kode;let reg=false;
+ document.body.innerHTML=`<div class="auth"><img src="logo.png" alt=""><h1>HAPIA Office</h1><p class="lead" style="text-align:center">${conn?'Sambungkan ke data organisasi':'Masuk ke akun Anda'}</p>
+ <form id="af">${conn?`${c.ep?'':'<label class="f"><span>URL Apps Script (berakhiran /exec)</span><input name="ep" placeholder="https://script.google.com/macros/s/…/exec" autocomplete="off" required></label>'}
+  <label class="f"><span>Kode organisasi</span><input name="kode" type="password" minlength="6" autocomplete="off" required></label>
+  <p class="lead">Pertama kali? Kode yang Anda buat di sini menjadi kode organisasi. Pengurus lain cukup membuka tautan sambung atau memindai QR dari menu sinkronisasi.</p><button class="btn" id="go">Sambungkan</button>`
+ :`<label class="f" id="nm"><span>Nama</span><input name="nama" required autocomplete="username"></label><label class="f" id="dp" hidden><span>Departemen / jabatan</span><input name="dept" placeholder="mis. Departemen Dakwah"></label>
+  <label class="f"><span>PIN (minimal 4 karakter)</span><input name="pin" type="password" minlength="4" required autocomplete="current-password"></label>
+  <button class="btn" id="go">Masuk</button><button class="btn ghost" type="button" id="sw">Belum punya akun? Daftar</button><button class="btn ghost" type="button" id="re">Ganti koneksi</button>`}
+ <p id="am" class="lead">${note}</p></form></div><div id="toast"></div>`;
+ if(!conn){$('#sw').onclick=()=>{reg=!reg;$('#dp').hidden=!reg;$('#go').textContent=reg?'Daftar':'Masuk';$('#sw').textContent=reg?'Sudah punya akun? Masuk':'Belum punya akun? Daftar'};
+  $('#re').onclick=()=>{localStorage.removeItem('hapia.sync');authView()}}
+ $('#af').onsubmit=async e=>{e.preventDefault();const f=Object.fromEntries(new FormData(e.target)),b=$('#go');b.disabled=true;$('#am').textContent='Menghubungkan…';
+  const m=conn?await connect(f.ep||c.ep,f.kode):reg?await register(f.nama,f.dept||'',f.pin):await login(f.nama,f.pin);
+  if(m){b.disabled=false;return $('#am').textContent=m}conn?authView():boot()};
 }
-async function boot(){
- const {data:{session}}=await sb.auth.getSession();if(!session)return authView();
- const {data}=await sb.from('profiles').select('*').eq('id',session.user.id).single();me=data;if(!me)return authView('Profil tidak ditemukan.');
- await loadAll();
- document.body.innerHTML=`<header class="top"><img src="logo.png" alt=""><b>HAPIA Office<small>${esc(me.name)}, ${ROLE[me.role]}</small></b><button id="out">Keluar</button></header><div class="off">Anda sedang offline. Perubahan akan tersinkron saat online.</div><main id="v"></main><nav class="tabs"><a href="#/" data-t="home">Beranda</a><a href="#/baru" data-t="baru">Ajukan</a></nav><div id="toast"></div>`;
- $('#out').onclick=async()=>{await sb.auth.signOut();location.reload()};
- if(!navigator.onLine)document.body.classList.add('offline');
- subscribe();addEventListener('hashchange',route);route();
+function boot(){
+ const jl=readJoinLink();if(!cfg().ep||!cfg().kode||!db().cred||!db().me)return authView(jl?'Perangkat tersambung. Silakan masuk.':'');
+ refresh();
+ document.body.innerHTML=`<header class="top"><img src="logo.png" alt=""><b>HAPIA Office<small>${esc(me.name)}, ${ROLE[me.role]}</small></b>${me.role==='ketua'?'<a class="tl2" href="#/pengguna">Pengguna</a>':''}<button class="pill" id="sync" data-st="off" aria-label="Sinkronisasi"><i class="dot"></i><span class="sy-t">Offline</span></button><button id="out">Keluar</button></header><div class="off">Anda sedang offline. Perubahan disimpan dan dikirim saat online.</div><main id="v"></main><nav class="tabs"><a href="#/" data-t="home">Beranda</a><a href="#/baru" data-t="baru">Ajukan</a></nav><div id="toast"></div>`;
+ $('#out').onclick=()=>{if(db().out.length&&!confirm('Ada perubahan yang belum terkirim dan akan hilang. Tetap keluar?'))return;logout();location.reload()};
+ $('#sync').onclick=syModal;if(!navigator.onLine)document.body.classList.add('offline');
+ addEventListener('hashchange',()=>route());route();pill();start();
+ if(jl)toast('Perangkat tersambung');
+}
+function syModal(){
+ let qr='';try{qr=QR.svg(QR.make(joinLink()),{border:2,dark:'#33301F',light:'#ffffff'})}catch{}
+ const o=document.createElement('div');o.className='overlay';
+ o.innerHTML=`<div class="modal" role="dialog" aria-modal="true"><h3>Sinkronisasi</h3><p>Status: <b>${SYT[state.st]}</b>. Perubahan menunggu kirim: ${db().out.length}.</p><div class="qrbox">${qr}</div>
+ <p class="lead">Pindai QR atau buka tautan di perangkat lain untuk tersambung ke data organisasi yang sama. Setiap orang tetap masuk dengan nama dan PIN sendiri. Jangan bagikan ke pihak di luar pengurus.</p>
+ <div class="btns"><button class="btn" id="m-l">Salin tautan sambung</button><button class="btn ghost" id="m-n">Sinkronkan sekarang</button><button class="btn ghost" id="m-x">Tutup</button></div></div>`;
+ document.body.append(o);const x=()=>o.remove();o.onclick=e=>{if(e.target===o)x()};$('#m-x',o).onclick=x;
+ $('#m-n',o).onclick=()=>{x();flush();toast('Menyinkronkan…')};
+ $('#m-l',o).onclick=async()=>{try{await navigator.clipboard.writeText(joinLink());toast('Tautan sambung disalin')}catch{prompt('Salin tautan ini:',joinLink())}};
+}
+function users(v){
+ if(me.role!=='ketua')return home(v);
+ v.innerHTML=`<a href="#/">← Beranda</a><h1 style="margin-top:8px">Pengguna</h1><p class="lead">Atur peran setiap akun. Pendaftar baru otomatis menjadi Kepala Departemen.</p><div class="list">${db().users.map(u=>`<div class="row"><b>${esc(u.nama)}</b>${u.id===me.id?'<span class="chip">Anda</span>':`<select data-id="${u.id}" aria-label="Peran ${esc(u.nama)}">${Object.entries(ROLE).map(([k,l])=>`<option value="${k}" ${k===u.role?'selected':''}>${l}</option>`).join('')}</select>`}<span class="m">${esc(u.dept||'-')}</span></div>`).join('')}</div>`;
+ $$('select[data-id]',v).forEach(s=>s.onchange=async()=>toast(await setRole(s.dataset.id,s.value)||'Peran diperbarui'));
 }
 
 /* ---------- router ---------- */
-function route(){
+function route(soft){
  const [,a,b,c]=location.hash.slice(1).split('/');const v=$('#v');if(!v)return;
- $$('.tabs a').forEach(x=>x.classList.toggle('on',x.dataset.t===(a==='baru'?'baru':!a||a==='r'?'home':'')));scrollTo(0,0);
+ $$('.tabs a').forEach(x=>x.classList.toggle('on',x.dataset.t===(a==='baru'?'baru':!a||a==='r'?'home':'')));if(!soft)scrollTo(0,0);
  if(a==='baru'&&!b)return pick(v);
  if(a==='baru'&&b==='surat'&&!c)return pickLetter(v);
  if(a==='baru')return form(v,b,c);
+ if(a==='pengguna')return users(v);
  if(a==='r')return detail(v,b);
  home(v);
 }
@@ -101,14 +123,14 @@ function form(v,type,tid){
  $('#f').onsubmit=async e=>{e.preventDefault();const b=$('#send');b.disabled=true;b.textContent='Mengirim…';
   try{const fd=new FormData(e.target),data={};F.forEach(f=>data[f.k]=fd.get(f.k));F.filter(f=>f.t==='table').forEach(f=>{data[f.k]=$$(`.tbl[data-k="${f.k}"] .ir`).map(r=>$$('input',r).map(i=>i.value.trim())).filter(r=>r.some(Boolean));if(f.r!==false&&!data[f.k].length)throw Error('Isi minimal satu baris pada: '+f.l)});if(def?.items){data.items=items();if(!data.items.length)throw Error('Isi minimal satu baris rincian biaya.')}
    const files=[];for(const f of fd.getAll('files'))if(f.size)files.push(await upload(f));
-   const year=new Date().getFullYear(),seq=reqs.filter(r=>r.type==='surat'&&new Date(r.created_at).getFullYear()===year).length+1,now=new Date().toISOString();
    const title=tpl?`${tpl.n}: ${data.kegiatan||data.acara||data.judul||data.nama||data.divisi||data.periode||data.pihak||data.target||data.penerima||data.instansi||data.mitra||''}`:def.title(data);
-   const {data:row,error}=await sb.from('requests').insert({type,template:tid||null,title,data,files,nomor:type==='surat'?nomor(seq,now):null,created_by:me.id,by_name:me.name,dept:me.dept,step:0,status:'proses',history:[{at:now,by:me.name,role:me.role,act:'Mengajukan'}]}).select().single();
-   if(error)throw error;reqs.unshift(row);toast('Pengajuan terkirim');location.hash='#/r/'+row.id}
+   const now=new Date().toISOString(),cid=crypto.randomUUID();
+   optimistic({id:cid,type,template:tid||null,title,data,files,nomor:type==='surat'?'(menunggu sinkron)':null,created_by:me.id,by_name:me.name,dept:me.dept,step:0,status:'proses',signed:false,history:[{at:now,by:me.name,role:me.role,act:'Mengajukan'}],created_at:now,updated_at:now});
+   queue({t:'submit',cid,req:{type,template:tid||null,title,data,files}});
+   toast(navigator.onLine?'Pengajuan dikirim':'Tersimpan, dikirim saat online');location.hash='#/r/'+cid}
   catch(err){toast(err.message);b.disabled=false;b.textContent='Kirim pengajuan'}};
 }
 const items=()=>$$('#it .ir').map(r=>{const i=$$('input',r);return{u:i[0].value,q:+i[1].value||0,s:i[2].value,h:+i[3].value||0}}).filter(i=>i.u);
-async function upload(f){const p=`${me.id}/${Date.now()}_${f.name.replace(/[^\w.-]/g,'_')}`;const {error}=await sb.storage.from('bukti').upload(p,f);if(error)throw error;return{name:f.name,url:sb.storage.from('bukti').getPublicUrl(p).data.publicUrl}}
 
 /* ---------- dokumen ---------- */
 function sig(r,cols){
@@ -142,22 +164,25 @@ function detail(v,id){
  <div class="cols"><div><div class="dl noprint"><button class="btn" id="pdf">Unduh PDF</button><button class="btn ghost" id="doc">Word</button><button class="btn ghost" id="xls">Excel</button><button class="btn ghost" id="json">JSON</button></div>
  <div class="paperwrap"><article class="paper" id="paper">${docHtml(r)}</article></div></div>
  <aside class="noprint">${mine?`<div class="card act"><h3>Tindakan Anda</h3>${r.type==='media'&&holder(r)==='pdd'?'<label class="f"><span>Unggah hasil desain</span><input type="file" id="hasil" accept="image/*,application/pdf"></label>':''}<textarea id="note" rows="3" placeholder="Catatan (wajib bila menolak)"></textarea><div class="btns"><button class="btn" id="ok">${flow[r.step][1]}</button><button class="btn bad" id="no">Tolak</button></div></div>`:''}
- ${r.files?.length?`<div class="card" style="margin-bottom:12px"><h3>Berkas</h3>${r.files.map(f=>`<p style="margin:6px 0"><a href="${f.url}" target="_blank" rel="noopener">${esc(f.name)}</a>${f.hasil?' (hasil desain)':''}</p>`).join('')}</div>`:''}
+ ${r.files?.length?`<div class="card" style="margin-bottom:12px"><h3>Berkas</h3>${r.files.map((f,i)=>`<p style="margin:6px 0"><a href="#" data-fi="${i}">${esc(f.name)}</a>${f.hasil?' (hasil desain)':''}</p>`).join('')}</div>`:''}
  <div class="card"><h3 style="margin-bottom:10px">Riwayat</h3><ul class="tl">${r.history.map(h=>`<li><b>${esc(h.act)}</b> oleh ${esc(h.by)}<small>${ROLE[h.role]}, ${new Date(h.at).toLocaleString('id-ID',{dateStyle:'medium',timeStyle:'short'})}</small>${h.note?`<div>${esc(h.note)}</div>`:''}</li>`).join('')}</ul></div></aside></div>`;
  $('#pdf').onclick=()=>print();$('#doc').onclick=()=>exportDoc(r);$('#xls').onclick=()=>exportXls(r);$('#json').onclick=()=>save(new Blob([JSON.stringify(r,null,2)],{type:'application/json'}),fname(r,'json'));
  if(mine){$('#ok').onclick=()=>act(r,'ok');$('#no').onclick=()=>act(r,'no')}
+ $$('[data-fi]').forEach(l=>l.onclick=async e=>{e.preventDefault();const f=r.files[l.dataset.fi];try{toast('Mengunduh dari Drive…');const u=await fileUrl(f);Object.assign(document.createElement('a'),{href:u,download:f.name}).click()}catch(err){toast(err.message)}});
+}
+function transition(r,kind,note,hasil){
+ const flow=FLOWS[r.type],now=new Date().toISOString(),n={...r,files:[...(r.files||[])],history:[...r.history]};
+ n.history.push({at:now,by:me.name,role:me.role,act:kind==='no'?'Menolak':flow[r.step][1],note});
+ if(kind==='no')n.status='ditolak';else{if(hasil)n.files.push({...hasil,hasil:true});if(flow[r.step][0]==='ketua'&&r.type!=='media'){n.signed=true;n.signed_at=now}n.step++;if(n.step>=flow.length)n.status='selesai'}
+ n.updated_at=now;return n;
 }
 async function act(r,kind){
  const note=$('#note').value.trim();if(kind==='no'&&!note)return toast('Tulis alasan penolakan di kolom catatan.');
  $$('.act button').forEach(b=>b.disabled=true);
- try{const flow=FLOWS[r.type],now=new Date().toISOString();let {step,status,signed,signed_at,files}=r;files=[...(r.files||[])];
-  const hist=[...r.history,{at:now,by:me.name,role:me.role,act:kind==='no'?'Menolak':flow[r.step][1],note}];
-  if(kind==='no')status='ditolak';else{
-   const h=$('#hasil');if(h?.files[0])files.push({...await upload(h.files[0]),hasil:true});
-   if(flow[r.step][0]==='ketua'&&r.type!=='media'){signed=true;signed_at=now;fresh=r.id}
-   step++;if(step>=flow.length)status='selesai'}
-  const {data,error}=await sb.from('requests').update({step,status,signed,signed_at,files,history:hist,updated_at:now}).eq('id',r.id).select().single();
-  if(error)throw error;reqs=reqs.map(x=>x.id===r.id?data:x);toast(kind==='no'?'Pengajuan ditolak':'Berhasil diproses');detail($('#v'),r.id)}
+ try{let hasil=null;const h=$('#hasil');if(kind==='ok'&&h?.files[0])hasil=await upload(h.files[0]);
+  const n=transition(r,kind,note,hasil);if(n.signed&&!r.signed)fresh=r.id;
+  optimistic(n);queue({t:'act',id:r.id,step:r.step,kind,note,files:hasil?[hasil]:undefined});
+  toast(kind==='no'?'Pengajuan ditolak':navigator.onLine?'Berhasil diproses':'Tersimpan, dikirim saat online');detail($('#v'),r.id)}
  catch(e){toast(e.message);$$('.act button').forEach(b=>b.disabled=false)}
 }
 
