@@ -11,6 +11,7 @@ var FLOWS = {        // [peran yang memegang, label tindakan]. Harus sama dengan
   anggaran: [['bendahara','Teruskan ke Ketua Umum'],['ketua','Setujui dan tanda tangani'],['bendahara','Kembalikan ke Kepala Departemen']],
   media:    [['pdd','Tandai selesai, kirim ke Ketua Umum'],['ketua','Setujui dan serahkan ke Kepala Departemen']]
 };
+var VER = 4;         // naikkan bila perilaku server berubah; aplikasi memperingatkan Ketua Umum jika skrip yang terpasang lebih lama
 var ROLES = ['kadep','sekretaris','ketua','bendahara','pembina','pdd'];
 var ROMAN = ['I','II','III','IV','V','VI','VII','VIII','IX','X','XI','XII'];
 
@@ -33,7 +34,7 @@ function eq_(a, b) { a = String(a); b = String(b); if (a.length !== b.length) re
 function hash_(pin, salt) { return Utilities.base64Encode(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, salt + ':' + pin)); }
 function safe_(s) { return String(s || '').replace(/[^\w-]/g, '').slice(0, 64); }
 
-function doGet() { return out_({ ok: true, kode: kode_() ? 'sudah diatur' : 'belum' }); }
+function doGet() { return out_({ ok: true, ver: VER, kode: kode_() ? 'sudah diatur' : 'belum' }); }
 
 function doPost(e) {
   try {
@@ -47,7 +48,7 @@ function doPost(e) {
     }
     if (K.length < 6) return out_({ ok: false, error: 'belumkode' });
     if (!eq_(k, K)) { cache.put('gagal', String(fails + 1), 600); return out_({ ok: false, error: 'kode' }); }
-    if (d.aksi === 'claim' || d.aksi === 'ping') return out_({ ok: true });
+    if (d.aksi === 'claim' || d.aksi === 'ping') return out_({ ok: true, ver: VER });
     var lock = LockService.getScriptLock(); lock.waitLock(25000);
     try {
       if (d.aksi === 'daftar') return out_(daftar_(d));
@@ -119,7 +120,7 @@ function pull_(u, d) {
   var ts = ts_(), since = Number(d.since || 0);
   if (since && since === ts) return { ok: true, same: true, ts: ts };
   var rs = reqs_().filter(function (x) { return x.ut > since && (since || !x.rec.deleted) && (u.role !== 'kadep' || x.owner === u.id); }).map(function (x) { return x.rec; });
-  return { ok: true, ts: ts, me: pub_(u), users: users_().map(pub_), reqs: rs };
+  return { ok: true, ver: VER, ts: ts, me: pub_(u), users: users_().map(pub_), reqs: rs };
 }
 function ops_(u, d) {
   var res = [], all = reqs_(), changed = false, ts = 0;
@@ -184,13 +185,16 @@ function resubmit_(u, op, all, ts) {                           // pengaju memper
 }
 function hapus_(u, op, all, ts) {                              // hanya Ketua Umum; berkas Drive ikut dihapus
   if (u.role !== 'ketua') return { ok: false, error: 'Hanya Ketua Umum yang boleh menghapus' };
-  (op.ids || []).slice(0, 200).forEach(function (id) {
+  var n = 0, gagalDrive = 0;
+  (op.ids || []).slice(0, 100).forEach(function (id) {
     var x = all.filter(function (y) { return y.id === id; })[0];
     if (!x || x.rec.deleted) return;
-    (x.rec.files || []).forEach(function (f) { for (var i = 0; i < Number(f.n || 0) && i < 40; i++) { var it = folder_().getFilesByName(safe_(f.fid) + '.' + i); while (it.hasNext()) it.next().setTrashed(true); } });
-    var tomb = { id: id, deleted: true, created_by: x.rec.created_by, ut: ts }; save_(tomb, x.row, ts); x.rec = tomb; x.ut = ts;
+    try {                                                      // gagal menghapus berkas Drive tidak boleh menahan penghapusan pengajuan
+      (x.rec.files || []).forEach(function (f) { for (var i = 0; i < Number(f.n || 0) && i < 40; i++) { var it = folder_().getFilesByName(safe_(f.fid) + '.' + i); while (it.hasNext()) it.next().setTrashed(true); } });
+    } catch (e) { gagalDrive++; console.error('Drive: ' + e); }
+    var tomb = { id: id, deleted: true, created_by: x.rec.created_by, ut: ts }; save_(tomb, x.row, ts); x.rec = tomb; x.ut = ts; n++;
   });
-  return { ok: true };
+  return { ok: true, n: n, gagalDrive: gagalDrive };
 }
 
 /* ===== Berkas di Google Drive (dipecah per bagian) ===== */

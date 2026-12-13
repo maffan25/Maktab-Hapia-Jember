@@ -19,7 +19,7 @@ const FORMS={
   {k:'judul',l:'Judul / nama kegiatan'},{k:'jenis',l:'Jenis media',t:'select',o:['Flyer pengumuman','Poster','Story / feed Instagram','Video pendek','Lainnya']},{k:'deadline',l:'Dibutuhkan paling lambat',t:'date'},{k:'isi',l:'Teks yang dicantumkan',t:'textarea'},{k:'acuan',l:'Ukuran / platform / acuan desain',r:false},{k:'ket',l:'Catatan tambahan',t:'textarea',r:false}]}};
 
 let me,reqs=[],names={ketua:'Ketua Umum',bendahara:'Bendahara',sekretaris:'Sekretaris'},fresh=null,filter='semua';
-const toast=m=>{const t=$('#toast');t.textContent=m;t.classList.add('on');setTimeout(()=>t.classList.remove('on'),2600)};
+let toastT=0;const toast=m=>{const t=$('#toast');if(!t)return;t.textContent=m;t.classList.add('on');clearTimeout(toastT);toastT=setTimeout(()=>t.classList.remove('on'),Math.min(8000,2400+String(m).length*45))};
 const holder=r=>r.status==='proses'?FLOWS[r.type][r.step][0]:null;
 const chip=r=>r._p?'<span class="chip">Menunggu sinkron</span>':r.status==='revisi'?`<span class="chip revisi">Revisi: ${r.rev.to==='pdd'?'PDD':'pengaju'}</span>`:`<span class="chip ${r.status}">${r.status==='proses'?'Di meja '+ROLE[holder(r)]:r.status==='selesai'?'Selesai':'Ditolak'}</span>`;
 const canAct=r=>r.status==='proses'?holder(r)===me.role&&me.role!=='kadep':r.status==='revisi'?(r.rev.to==='kadep'?r.created_by===me.id:me.role==='pdd'):false;
@@ -27,20 +27,74 @@ const ctx=()=>({ketua:names.ketua,bendahara:names.bendahara,sekretaris:names.sek
 addEventListener('online',()=>document.body.classList.remove('offline'));
 addEventListener('offline',()=>document.body.classList.add('offline'));
 
+const VER=4;   // versi Code.gs yang dibutuhkan aplikasi ini
+let selMode=false;const sel=new Set();
+
+/* ---------- efek ketik ---------- */
+const REDUCED=matchMedia('(prefers-reduced-motion:reduce)').matches;
+const mkTW=()=>({key:'',i:0,done:false,timer:0}),HOME_TW=mkTW(),AUTH_TW=mkTW();
+function typeInto(el,text,st,lag=420){   // mengetik satu kali per sesi; render ulang (sinkron) melanjutkan, tidak mengulang
+ if(!el)return;clearTimeout(st.timer);
+ if(st.key!==text){st.key=text;st.i=0;st.done=false}
+ if(REDUCED)st.done=true;if(st.done)st.i=text.length;
+ el.innerHTML=`<span class="sr">${esc(text)}</span><span class="tw-g" aria-hidden="true">${esc(text)}</span><span class="tw-o" aria-hidden="true"><span class="tw-t"></span><i class="tw-c"></i></span>`;
+ const t=$('.tw-t',el),c=$('.tw-c',el),paint=()=>{t.textContent=text.slice(0,st.i)};paint();
+ if(st.done){c.classList.add('off');return}
+ const step=()=>{if(!t.isConnected)return;
+  if(st.i>=text.length){st.done=true;setTimeout(()=>c.classList.add('off'),1800);return}
+  const ch=text[st.i++];paint();st.timer=setTimeout(step,ch===','?280:ch===' '?80:34+Math.random()*46)};
+ st.timer=setTimeout(step,st.i?0:lag);
+}
+
+/* ---------- efek tekan ---------- */
+const PRESS='.btn,.tile,.row,.tabs a,.filters button,.top button,.ra button,.pill,.tl2';
+const lift=()=>$$('.pressing').forEach(x=>x.classList.remove('pressing'));
+document.addEventListener('pointerdown',e=>{const t=e.target.closest?.(PRESS);if(!t||t.disabled)return;
+ const r=t.getBoundingClientRect();t.style.setProperty('--px',(e.clientX-r.left)+'px');t.style.setProperty('--py',(e.clientY-r.top)+'px');
+ t.classList.add('pressing');setTimeout(lift,1600);
+ if(t.classList.contains('btn')&&navigator.vibrate)try{navigator.vibrate(6)}catch{}},{passive:true});
+['pointerup','pointercancel','dragend','scroll'].forEach(ev=>addEventListener(ev,lift,{passive:true,capture:true}));
+document.addEventListener('touchstart',()=>{},{passive:true});   // mengaktifkan :active di iOS Safari
+
+/* ---------- dialog konfirmasi ---------- */
+function ask({title,msg,ok='Ya',cancel='Batal',danger=false}){
+ return new Promise(res=>{
+  const o=document.createElement('div');o.className='overlay';
+  o.innerHTML=`<div class="modal ask" role="alertdialog" aria-modal="true" aria-labelledby="ak-t" aria-describedby="ak-m"><h3 id="ak-t">${esc(title)}</h3><p id="ak-m" class="lead">${esc(msg)}</p><div class="btns"><button type="button" class="btn ghost" data-v="0">${esc(cancel)}</button><button type="button" class="btn ${danger?'danger':''}" data-v="1">${esc(ok)}</button></div></div>`;
+  const key=e=>{if(e.key==='Escape')done(false)},done=v=>{removeEventListener('keydown',key);o.classList.add('bye');setTimeout(()=>o.remove(),170);res(v)};
+  o.onclick=e=>{if(e.target===o)return done(false);const b=e.target.closest('[data-v]');if(b)done(b.dataset.v==='1')};
+  document.body.append(o);addEventListener('keydown',key);$('[data-v="0"]',o).focus();
+ });
+}
+
+/* ---------- hapus pengajuan (Ketua Umum) ---------- */
+async function removeReqs(ids,label,opts={}){
+ const n=ids.length;if(!n)return false;
+ const ok=await ask({title:n===1?'Hapus pengajuan ini?':`Hapus ${n} pengajuan?`,
+  msg:(n===1?`“${label||'Pengajuan'}” akan dihapus permanen`:`${n} pengajuan akan dihapus permanen`)+' beserta berkasnya di Drive. Tindakan ini tidak bisa dibatalkan.',ok:'Hapus permanen',danger:true});
+ if(!ok)return false;
+ if(opts.leave)location.hash='#/';
+ removeLocal(ids);sel.clear();
+ for(let i=0;i<ids.length;i+=40)queue({t:'hapus',cid:crypto.randomUUID(),ids:ids.slice(i,i+40)});
+ toast(navigator.onLine?'Menghapus…':'Dihapus di perangkat ini, dikirim saat online');
+ return true;
+}
+
 /* ---------- data dan sinkronisasi ---------- */
 const SYT={off:'Offline',wait:'Menunggu',busy:'Sinkron…',ok:'Tersinkron',err:'Gagal',kode:'Kode salah',akun:'Akun ditolak'};
 function refresh(){const D=db();me=D.me?{id:D.me.id,name:D.me.nama,dept:D.me.dept,role:D.me.role}:null;
  reqs=D.reqs.slice().sort((x,y)=>new Date(y.created_at)-new Date(x.created_at));D.users.forEach(u=>{if(names[u.role])names[u.role]=u.nama})}
-const pill=()=>{const b=$('#sync');if(b){b.dataset.st=state.st;$('.sy-t',b).textContent=SYT[state.st]+(db().out.length?` (${db().out.length})`:'')}};
+const pill=()=>{const b=$('#sync');if(b){b.dataset.st=state.st;$('.sy-t',b).textContent=SYT[state.st]+(db().out.length?` (${db().out.length})`:'')}
+ const vb=$('#vb');if(vb){const old=me?.role==='ketua'&&db().ver&&db().ver<VER;vb.hidden=!old;if(old)vb.innerHTML='Skrip server belum versi terbaru, jadi menghapus pengajuan bisa gagal. Tempel <b>Code.gs</b> terbaru di Apps Script, lalu buat <b>Deployment baru</b>.'}};
 let lastSig='';
 onChange(()=>{refresh();pill();const D=db(),sig=JSON.stringify([D.ts,D.out.length,D.users.length,D.reqs.map(r=>r.id+r.step+r.status+(r._p?1:0))]);
  if(sig===lastSig)return;lastSig=sig;if($('#v')&&!location.hash.startsWith('#/baru')&&!$('textarea:focus,input:focus,select:focus'))route(true)});
-addEventListener('hapia:err',e=>toast(e.detail));
+addEventListener('hapia:err',e=>toast(e.detail));addEventListener('hapia:msg',e=>toast(e.detail));
 
 /* ---------- masuk dan kerangka ---------- */
 function authView(note=''){
  const c=cfg(),conn=!c.ep||!c.kode;let reg=false;
- document.body.innerHTML=`<div class="auth"><img src="logo.png" alt=""><h1>HAPIA Office</h1><p class="lead" style="text-align:center">${conn?'Sambungkan ke data organisasi':'Masuk ke akun Anda'}</p>
+ document.body.innerHTML=`<div class="auth"><img src="logo.png" alt=""><h1>HAPIA Office</h1><p class="salam" id="salam"></p><p class="lead" style="text-align:center">${conn?'Sambungkan ke data organisasi':'Masuk ke akun Anda'}</p>
  <form id="af">${conn?`${c.ep?'':'<label class="f"><span>URL Apps Script (berakhiran /exec)</span><input name="ep" placeholder="https://script.google.com/macros/s/…/exec" autocomplete="off" required></label>'}
   <label class="f"><span>Kode organisasi</span><input name="kode" type="password" minlength="6" autocomplete="off" required></label>
   <p class="lead">Pertama kali? Kode yang Anda buat di sini menjadi kode organisasi. Pengurus lain cukup membuka tautan sambung atau memindai QR dari menu sinkronisasi.</p><button class="btn" id="go">Sambungkan</button>`
@@ -48,6 +102,7 @@ function authView(note=''){
   <label class="f"><span>PIN (minimal 4 karakter)</span><input name="pin" type="password" minlength="4" required autocomplete="current-password"></label>
   <button class="btn" id="go">Masuk</button><button class="btn ghost" type="button" id="sw">Belum punya akun? Daftar</button><button class="btn ghost" type="button" id="re">Ganti koneksi</button>`}
  <p id="am" class="lead">${note}</p></form></div><div id="toast"></div>`;
+ typeInto($('#salam'),'Assalamu’alaikum warahmatullahi wabarakatuh',AUTH_TW,350);
  if(!conn){$('#sw').onclick=()=>{reg=!reg;$('#dp').hidden=!reg;$('#go').textContent=reg?'Daftar':'Masuk';$('#sw').textContent=reg?'Sudah punya akun? Masuk':'Belum punya akun? Daftar'};
   $('#re').onclick=()=>{localStorage.removeItem('hapia.sync');authView()}}
  $('#af').onsubmit=async e=>{e.preventDefault();const f=Object.fromEntries(new FormData(e.target)),b=$('#go');b.disabled=true;$('#am').textContent='Menghubungkan…';
@@ -57,8 +112,8 @@ function authView(note=''){
 function boot(){
  const jl=readJoinLink();if(!cfg().ep||!cfg().kode||!db().cred||!db().me)return authView(jl?'Perangkat tersambung. Silakan masuk.':'');
  refresh();
- document.body.innerHTML=`<header class="top"><img src="logo.png" alt=""><b>HAPIA Office<small>${esc(me.name)}, ${ROLE[me.role]}</small></b>${me.role==='ketua'?'<a class="tl2" href="#/pengguna">Pengguna</a>':''}<button class="pill" id="sync" data-st="off" aria-label="Sinkronisasi"><i class="dot"></i><span class="sy-t">Offline</span></button><button id="out">Keluar</button></header><div class="off">Anda sedang offline. Perubahan disimpan dan dikirim saat online.</div><main id="v"></main><nav class="tabs"><a href="#/" data-t="home">Beranda</a><a href="#/baru" data-t="baru">Ajukan</a></nav><div id="toast"></div>`;
- $('#out').onclick=()=>{if(db().out.length&&!confirm('Ada perubahan yang belum terkirim dan akan hilang. Tetap keluar?'))return;logout();location.reload()};
+ document.body.innerHTML=`<header class="top"><img src="logo.png" alt=""><b>HAPIA Office<small>${esc(me.name)}, ${ROLE[me.role]}</small></b>${me.role==='ketua'?'<a class="tl2" href="#/pengguna">Pengguna</a>':''}<button class="pill" id="sync" data-st="off" aria-label="Sinkronisasi"><i class="dot"></i><span class="sy-t">Offline</span></button><button id="out">Keluar</button></header><div class="off">Anda sedang offline. Perubahan disimpan dan dikirim saat online.</div><div class="vbar" id="vb" hidden></div><main id="v"></main><nav class="tabs"><a href="#/" data-t="home">Beranda</a><a href="#/baru" data-t="baru">Ajukan</a></nav><div id="toast"></div>`;
+ $('#out').onclick=async()=>{if(db().out.length&&!await ask({title:'Keluar sekarang?',msg:'Ada perubahan yang belum terkirim dan akan hilang bila Anda keluar.',ok:'Tetap keluar',danger:true}))return;logout();location.reload()};
  $('#sync').onclick=syModal;if(!navigator.onLine)document.body.classList.add('offline');
  addEventListener('hashchange',()=>route());route();pill();start();
  if(jl)toast('Perangkat tersambung');
@@ -76,13 +131,14 @@ function syModal(){
 function users(v){
  if(me.role!=='ketua')return home(v);
  v.innerHTML=`<a href="#/">← Beranda</a><h1 style="margin-top:8px">Pengguna</h1><p class="lead">Atur peran setiap akun. Pendaftar baru otomatis menjadi Kepala Departemen.</p><div class="list">${db().users.map(u=>`<div class="row"><b>${esc(u.nama)}</b>${u.id===me.id?'<span class="chip">Anda</span>':`<span class="ra" style="gap:6px"><select data-id="${u.id}" aria-label="Peran ${esc(u.nama)}">${Object.entries(ROLE).map(([k,l])=>`<option value="${k}" ${k===u.role?'selected':''}>${l}</option>`).join('')}</select><button type="button" class="rdel" data-del="${u.id}" data-n="${esc(u.nama)}" aria-label="Hapus akun ${esc(u.nama)}" style="width:auto;padding:0 10px">Hapus</button></span>`}<span class="m">${esc(u.dept||'-')}</span></div>`).join('')}</div>`;
- $$('[data-del]',v).forEach(b=>b.onclick=async()=>{if(!confirm(`Hapus akun ${b.dataset.n}? Pengajuan yang pernah dibuatnya tetap ada.`))return;toast(await delUser(b.dataset.del)||'Akun dihapus')});
+ $$('[data-del]',v).forEach(b=>b.onclick=async()=>{if(!await ask({title:`Hapus akun ${b.dataset.n}?`,msg:'Pengajuan yang pernah dibuatnya tetap ada.',ok:'Hapus akun',danger:true}))return;toast(await delUser(b.dataset.del)||'Akun dihapus')});
  $$('select[data-id]',v).forEach(s=>s.onchange=async()=>toast(await setRole(s.dataset.id,s.value)||'Peran diperbarui'));
 }
 
 /* ---------- router ---------- */
 function route(soft){
  const [,a,b,c]=location.hash.slice(1).split('/');const v=$('#v');if(!v)return;
+ if(a){selMode=false;sel.clear()}
  $$('.tabs a').forEach(x=>x.classList.toggle('on',x.dataset.t===(a==='baru'?'baru':!a||a==='r'?'home':'')));if(!soft)scrollTo(0,0);
  if(a==='baru'&&!b)return pick(v);
  if(a==='baru'&&b==='surat'&&!c)return pickLetter(v);
@@ -97,15 +153,31 @@ function route(soft){
 function home(v){
  const todo=reqs.filter(canAct).sort((x,y)=>new Date(x.created_at)-new Date(y.created_at));
  const list=reqs.filter(r=>filter==='semua'||r.status===filter);
- const row=r=>`<a class="row" href="#/r/${r.id}"><b>${esc(r.title)}</b>${chip(r)}<span class="m">${TYPE[r.type]}, ${esc(r.by_name)} (${esc(r.dept||'-')}), ${fmtDate(r.created_at)}</span></a>`;
- v.innerHTML=`<h1>Assalamu’alaikum, ${esc(me.name.split(' ')[0])}</h1><p class="lead">${me.role==='kadep'?'Ajukan surat, anggaran, media, atau proker dan pantau posisinya.':'Berikut pengajuan yang menunggu Anda.'}</p>
+ const canDel=me.role==='ketua',pickMode=canDel&&selMode;
+ [...sel].forEach(id=>{if(!reqs.some(r=>r.id===id))sel.delete(id)});
+ const inner=r=>`<b>${esc(r.title)}</b>${chip(r)}<span class="m">${TYPE[r.type]}, ${esc(r.by_name)} (${esc(r.dept||'-')}), ${fmtDate(r.created_at)}</span>`;
+ const row=r=>`<a class="row" href="#/r/${r.id}">${inner(r)}</a>`;
+ const prow=r=>`<label class="row pick"><input type="checkbox" class="ck" data-id="${r.id}" ${sel.has(r.id)?'checked':''} aria-label="Pilih ${esc(r.title)}">${inner(r)}</label>`;
+ v.classList.toggle('selmode',pickMode);
+ v.innerHTML=`<h1 class="greet" id="greet"></h1><p class="lead">${me.role==='kadep'?'Ajukan surat, anggaran, media, atau proker dan pantau posisinya.':'Berikut pengajuan yang menunggu Anda.'}</p>
  ${me.role==='kadep'&&!todo.length?'':`<div class="sec"><h2>${me.role==='pdd'?'Antrean PDD':me.role==='kadep'?'Perlu revisi Anda':'Menunggu tindakan Anda'}</h2><span>${todo.length}</span></div><div class="list">${todo.map(row).join('')||'<div class="empty">Tidak ada yang menunggu. Semua sudah ditangani.</div>'}</div>`}
- <div class="sec"><h2>Semua pengajuan</h2><a class="btn" href="#/baru">Ajukan baru</a></div>
+ <div class="sec"><h2>Semua pengajuan</h2><span class="secb">${canDel&&list.length?`<button class="btn ghost sm" id="selt" type="button">${pickMode?'Selesai':'Pilih'}</button>`:''}<a class="btn sm" href="#/baru">Ajukan baru</a></span></div>
  <div class="filters">${['semua','proses','revisi','selesai','ditolak'].map(f=>`<button data-f="${f}" class="${f===filter?'on':''}">${f[0].toUpperCase()+f.slice(1)}</button>`).join('')}</div>
- <div class="list">${list.map(row).join('')||'<div class="empty">Belum ada pengajuan. Mulai dengan tombol Ajukan baru.</div>'}</div>`;
+ <div class="list">${list.map(pickMode?prow:row).join('')||'<div class="empty">Belum ada pengajuan. Mulai dengan tombol Ajukan baru.</div>'}</div>`;
+ typeInto($('#greet'),`Assalamu’alaikum, ${me.name.split(' ')[0]}`,HOME_TW);
  $$('.filters button').forEach(b=>b.onclick=()=>{filter=b.dataset.f;home(v)});
+ const st=$('#selt');if(st)st.onclick=()=>{selMode=!selMode;sel.clear();home(v)};
+ if(pickMode){
+  const bar=document.createElement('div');bar.className='selbar';
+  bar.innerHTML=`<label><input type="checkbox" class="ck" id="selall" aria-label="Pilih semua"><span>Semua</span></label><em id="selc"></em><button class="btn danger sm" id="seldel" type="button">Hapus</button>`;v.append(bar);
+  const upd=()=>{const n=sel.size;$('#selc').textContent=n?`${n} dipilih`:'Pilih pengajuan';$('#seldel').disabled=!n;$('#selall').checked=n>0&&list.every(r=>sel.has(r.id))};
+  $$('.ck[data-id]',v).forEach(c=>c.onchange=()=>{c.checked?sel.add(c.dataset.id):sel.delete(c.dataset.id);upd()});
+  $('#selall').onchange=e=>{list.forEach(r=>e.target.checked?sel.add(r.id):sel.delete(r.id));$$('.ck[data-id]',v).forEach(c=>c.checked=e.target.checked);upd()};
+  $('#seldel').onclick=()=>removeReqs([...sel]);
+  upd();
+ }
  const old=reqs.filter(r=>r.status==='selesai'||r.status==='ditolak');
- if(me.role==='ketua'&&old.length){const b=document.createElement('button');b.className='btn bad';b.style.marginTop='12px';b.textContent=`Bersihkan riwayat (${old.length} selesai / ditolak)`;b.onclick=()=>{if(!confirm(`Hapus permanen ${old.length} pengajuan yang sudah selesai atau ditolak, termasuk berkasnya?`))return;const ids=old.map(r=>r.id);removeLocal(ids);queue({t:'hapus',cid:crypto.randomUUID(),ids});toast('Riwayat dibersihkan')};v.append(b)}
+ if(canDel&&!pickMode&&old.length){const b=document.createElement('button');b.className='btn bad';b.type='button';b.style.marginTop='16px';b.textContent=`Bersihkan riwayat (${old.length} selesai / ditolak)`;b.onclick=()=>removeReqs(old.map(r=>r.id));v.append(b)}
 }
 const pick=v=>v.innerHTML=`<h1>Mau mengajukan apa?</h1><p class="lead">Pilih jenis pengajuan.</p><div class="tiles">${Object.keys(TYPE).map(k=>`<a class="tile" href="#/baru/${k}"><h2>${TYPE[k]}</h2><p>${DESC[k]}</p></a>`).join('')}</div>`;
 const pickLetter=v=>v.innerHTML=`<h1>Jenis surat</h1><p class="lead">24 template resmi HAPIA Jember.</p>${Object.entries(GROUPS).map(([g,ks])=>`<div class="sec"><h2>${g}</h2></div><div class="list">${ks.map(k=>`<a class="row" href="#/baru/surat/${k}"><b>${TEMPLATES[k].n}</b></a>`).join('')}</div>`).join('')}`;
@@ -186,17 +258,17 @@ function detail(v,id){
  const flow=FLOWS[r.type],mine=r.status==='proses'&&canAct(r);
  const steps=['Diajukan',...flow.map(f=>ROLE[f[0]]),'Selesai'].map((s,i)=>`<i class="${r.status==='selesai'||i<=r.step?'d':''} ${r.status==='proses'&&i===r.step+1?'c':''}">${s}</i>`).join('');
  v.innerHTML=`<a href="#/" class="noprint">← Beranda</a><div class="sec noprint"><h1>${esc(r.title)}</h1>${chip(r)}</div><div class="steps noprint">${steps}</div>
- <div class="cols"><div><div class="dl noprint"><button class="btn" id="pdf">Unduh PDF</button><button class="btn ghost" id="doc">Word</button><button class="btn ghost" id="xls">Excel</button><button class="btn ghost" id="json">JSON</button></div>
+ <div class="cols"><div><div class="dl noprint"><button class="btn" id="pdf">Unduh PDF</button><button class="btn ghost" id="doc">Word</button><button class="btn ghost" id="xls">Excel</button><button class="btn ghost" id="json">JSON</button>${me.role==='ketua'?'<button class="btn bad" id="del">Hapus</button>':''}</div>
  <div class="paperwrap"><article class="paper" id="paper">${docHtml(r)}</article></div></div>
 <aside class="noprint">${mine?`<div class="card act"><h3>Tindakan Anda</h3>${r.type==='media'&&holder(r)==='pdd'?'<label class="f"><span>Unggah hasil desain</span><input type="file" id="hasil" accept="image/*,application/pdf"></label>':''}<textarea id="note" rows="3" placeholder="Catatan (wajib bila meminta revisi atau menolak)"></textarea><div class="btns"><button class="btn" id="ok">${flow[r.step][1]}</button><button class="btn warn" id="rev">Minta revisi</button><button class="btn bad" id="no">Tolak</button></div></div>`
  :r.status==='revisi'&&canAct(r)?(r.rev.to==='kadep'?`<div class="card act"><h3>Perlu revisi dari Anda</h3><div class="note">${revNote(r)}</div><div class="btns"><a class="btn" href="#/ubah/${r.id}">Perbaiki dan ajukan ulang</a></div></div>`
   :`<div class="card act"><h3>Buat ulang desain</h3><div class="note">${revNote(r)}</div><label class="f"><span>Unggah desain baru</span><input type="file" id="hasil" accept="image/*,application/pdf"></label><textarea id="note" rows="2" placeholder="Catatan untuk Ketua Umum (opsional)"></textarea><div class="btns"><button class="btn" id="redo">Kirim ulang ke Ketua Umum</button></div></div>`):''}
  ${r.files?.length?`<div class="card" style="margin-bottom:12px"><h3>Berkas</h3>${r.files.map((f,i)=>`<p style="margin:6px 0"><a href="#" data-fi="${i}">${esc(f.name)}</a>${f.hasil?' (hasil desain)':''}</p>`).join('')}</div>`:''}
- <div class="card"><h3 style="margin-bottom:10px">Riwayat</h3><ul class="tl">${r.history.map(h=>`<li><b>${esc(h.act)}</b> oleh ${esc(h.by)}<small>${ROLE[h.role]}, ${new Date(h.at).toLocaleString('id-ID',{dateStyle:'medium',timeStyle:'short'})}</small>${h.note?`<div>${esc(h.note)}</div>`:''}</li>`).join('')}</ul></div>${me.role==='ketua'?'<button class="btn bad" id="del" style="margin-top:12px">Hapus pengajuan ini</button>':''}</aside></div>`;
+ <div class="card"><h3 style="margin-bottom:10px">Riwayat</h3><ul class="tl">${r.history.map(h=>`<li><b>${esc(h.act)}</b> oleh ${esc(h.by)}<small>${ROLE[h.role]}, ${new Date(h.at).toLocaleString('id-ID',{dateStyle:'medium',timeStyle:'short'})}</small>${h.note?`<div>${esc(h.note)}</div>`:''}</li>`).join('')}</ul></div></aside></div>`;
  $('#pdf').onclick=printFit;$('#doc').onclick=()=>exportDoc(r);$('#xls').onclick=()=>exportXls(r);$('#json').onclick=()=>save(new Blob([JSON.stringify(r,null,2)],{type:'application/json'}),fname(r,'json'));
  if(mine){$('#ok').onclick=()=>act(r,'ok');$('#no').onclick=()=>act(r,'no');$('#rev').onclick=()=>act(r,'rev')}
  if($('#redo'))$('#redo').onclick=()=>act(r,'redo');
- if($('#del'))$('#del').onclick=()=>{if(!confirm('Hapus pengajuan ini secara permanen, termasuk berkasnya?'))return;location.hash='#/';removeLocal([r.id]);queue({t:'hapus',cid:crypto.randomUUID(),ids:[r.id]});toast('Pengajuan dihapus')};
+ if($('#del'))$('#del').onclick=()=>removeReqs([r.id],r.title,{leave:true});
  $$('[data-fi]').forEach(l=>l.onclick=async e=>{e.preventDefault();const f=r.files[l.dataset.fi];try{toast('Mengunduh dari Drive…');const u=await fileUrl(f);Object.assign(document.createElement('a'),{href:u,download:f.name}).click()}catch(err){toast(err.message)}});
 }
 function transition(r,kind,note,hasil){

@@ -1,6 +1,11 @@
 // Sinkronisasi lokal-dulu: data tersimpan di perangkat, antrean perubahan dikirim ke Google Apps Script (Sheet + Drive).
 import {ENDPOINT} from './config.js';
-const KEY='hapia.db',SK='hapia.sync',EMPTY=()=>({ts:0,reqs:[],users:[],me:null,cred:null,out:[]});
+const KEY='hapia.db',SK='hapia.sync',EPK='hapia.ep',EMPTY=()=>({ts:0,reqs:[],users:[],me:null,cred:null,out:[],hid:[],ver:0});
+// Bila URL skrip di config.js berganti, data lokal dan koneksi lama dibuang agar tidak tersambung ke skrip yang salah.
+(()=>{if(!ENDPOINT)return;try{const last=localStorage.getItem(EPK);let st={};try{st=JSON.parse(localStorage.getItem(SK))||{}}catch{}
+ const same=last===ENDPOINT||(last==null&&String(st.ep||'').replace(/\s/g,'')===ENDPOINT);
+ if(!same){localStorage.removeItem(SK);localStorage.removeItem(KEY)}
+ localStorage.setItem(EPK,ENDPOINT)}catch{}})();
 let DB;try{DB={...EMPTY(),...JSON.parse(localStorage.getItem(KEY))}}catch{DB=EMPTY()}
 const listeners=[];let timer=0,busy=false,started=false;
 export const state={st:'off'};
@@ -8,7 +13,7 @@ export const db=()=>DB;
 export const onChange=f=>listeners.push(f);
 const persist=()=>{try{localStorage.setItem(KEY,JSON.stringify(DB))}catch{}};
 const emit=()=>listeners.forEach(f=>f());
-export const cfg=()=>{let o={};try{o=JSON.parse(localStorage.getItem(SK))||{}}catch{}return{ep:String(o.ep||ENDPOINT||'').replace(/[\s"'\u201C\u201D\u2018\u2019]/g,''),kode:o.kode||''}};
+export const cfg=()=>{let o={};try{o=JSON.parse(localStorage.getItem(SK))||{}}catch{}return{ep:String(ENDPOINT||o.ep||'').replace(/[\s"'\u201C\u201D\u2018\u2019]/g,''),kode:o.kode||''}};
 export const setCfg=o=>localStorage.setItem(SK,JSON.stringify(o));
 export const setSt=s=>{state.st=s;emit()};
 
@@ -18,7 +23,8 @@ async function api(body,ms=30000){
  finally{clearTimeout(t)}
 }
 const errTxt={kode:'Kode organisasi tidak cocok.',tunggu:'Terlalu banyak percobaan salah. Tunggu 10 menit.',akun:'Nama atau PIN salah.',ada:'Nama itu sudah terdaftar. Masuk saja, atau pakai nama lain.',data:'Data tidak valid (nama 2 karakter atau lebih, PIN 4 karakter atau lebih).',pendek:'Kode minimal 6 karakter.'};
-const fail=r=>errTxt[r.error]||'Skrip menolak permintaan. Buat Deployment baru lalu salin URL terbarunya.';
+const fail=r=>r.error==='belumkode'?'Skrip ini belum punya kode organisasi. Pilih Ganti koneksi, lalu buat kode baru.':errTxt[r.error]||'Skrip menolak permintaan. Buat Deployment baru lalu salin URL terbarunya.';
+const opErr=e=>/tidak dikenal/i.test(String(e))?'Skrip server belum mendukung hapus. Tempel Code.gs terbaru di Apps Script, lalu buat Deployment baru.':String(e||'Gagal diproses server');
 
 /* ---------- penyambungan ---------- */
 export async function connect(ep,kode){
@@ -49,14 +55,14 @@ export function readJoinLink(){
 /* ---------- penggabungan data ---------- */
 function merge(r){
  if(r.same)return;
- const prev=DB.me?.role;DB.me=r.me;DB.users=r.users;
- const queued=new Set(DB.out.map(o=>o.cid||o.id)),m=new Map(DB.reqs.map(x=>[x.id,x]));
- r.reqs.forEach(x=>{if(x.deleted)m.delete(x.id);else if(!queued.has(x.id))m.set(x.id,x)});      // server menang, kecuali perubahan lokal masih antre
+ const prev=DB.me?.role;DB.me=r.me;DB.users=r.users;DB.ver=r.ver||1;
+ const queued=new Set(DB.out.map(o=>o.cid||o.id)),hid=new Set(DB.hid||[]),m=new Map(DB.reqs.map(x=>[x.id,x]));
+ r.reqs.forEach(x=>{if(x.deleted)m.delete(x.id);else if(!queued.has(x.id)&&!hid.has(x.id))m.set(x.id,x)});      // server menang, kecuali perubahan lokal masih antre
  DB.reqs=[...m.values()];DB.ts=r.ts;persist();emit();
  if(prev&&prev!==r.me.role)pull(true);
 }
 export function optimistic(rec){const i=DB.reqs.findIndex(x=>x.id===rec.id);rec._p=1;i<0?DB.reqs.push(rec):DB.reqs[i]=rec;persist();emit()}
-export function removeLocal(ids){DB.reqs=DB.reqs.filter(x=>!ids.includes(x.id));persist();emit()}
+export function removeLocal(ids){DB.reqs=DB.reqs.filter(x=>!ids.includes(x.id));DB.hid=[...new Set([...(DB.hid||[]),...ids])];persist();emit()}   // id disembunyikan sampai server memastikan
 export async function delUser(id){const r=await api({aksi:'hapususer',id});if(!r.ok)return r.error==='izin'?'Hanya Ketua Umum yang boleh menghapus akun.':'Gagal menghapus akun.';await pull();return ''}
 export function queue(op){DB.out.push(op);persist();setSt('wait');clearTimeout(timer);timer=setTimeout(flush,800)}
 
@@ -69,9 +75,13 @@ export async function flush(){
  try{const sent=DB.out.slice(),r=await api({aksi:'ops',ops:sent});
   if(!r.ok){if(r.error==='akun')return kicked();setSt(r.error==='kode'?'kode':'err');busy=false;return}
   DB.out=DB.out.filter(o=>!sent.includes(o));
+  const rm=new Map(r.res.map(x=>[x.cid,x])),hap=sent.filter(o=>o.t==='hapus');
+  if(hap.length){DB.hid=(DB.hid||[]).filter(i=>!hap.some(o=>(o.ids||[]).includes(i)));
+   const n=hap.filter(o=>rm.get(o.cid)?.ok).reduce((a,o)=>a+(o.ids||[]).length,0);
+   if(n)window.dispatchEvent(new CustomEvent('hapia:msg',{detail:n+' pengajuan terhapus dari server'}))}
   const bad=r.res.filter(x=>!x.ok);bad.forEach(x=>{DB.reqs=DB.reqs.filter(q=>!(q.id===x.cid&&q._p&&q.history.length===1))});
   persist();busy=false;
-  if(bad.length){window.dispatchEvent(new CustomEvent('hapia:err',{detail:bad[0].error}));await pull(true)}else await pull();
+  if(bad.length){window.dispatchEvent(new CustomEvent('hapia:err',{detail:opErr(bad[0].error)}));await pull(true)}else await pull();
   if(DB.out.length)flush();
  }catch{setSt('err');busy=false}
 }
