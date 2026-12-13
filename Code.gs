@@ -57,6 +57,7 @@ function doPost(e) {
         case 'pull': return out_(pull_(u, d));
         case 'ops': return out_(ops_(u, d));
         case 'setrole': return out_(setrole_(u, d));
+        case 'hapususer': return out_(hapususer_(u, d));
         case 'pdfput': return out_(pdfput_(d));
         case 'pdfget': return out_(pdfget_(d));
         default: return out_({ ok: false, error: 'aksi' });
@@ -93,6 +94,13 @@ function setrole_(u, d) {
   sheet_('Users').getRange(t.row, 5).setValue(d.role); bump_(); return { ok: true };
 }
 
+function hapususer_(u, d) {
+  if (u.role !== 'ketua') return { ok: false, error: 'izin' };
+  var t = users_().filter(function (x) { return x.id === d.id; })[0];
+  if (!t || t.id === u.id) return { ok: false, error: 'data' };
+  sheet_('Users').deleteRow(t.row); bump_(); return { ok: true };
+}
+
 /* ===== Pengajuan ===== */
 function bump_() { var m = sheet_('Meta'), cur = Number(m.getRange('A1').getValue() || 0), ts = Math.max(Date.now(), cur + 1); m.getRange('A1').setValue(ts); return ts; }
 function ts_() { return Number(sheet_('Meta').getRange('A1').getValue() || 0); }
@@ -110,7 +118,7 @@ function save_(rec, row, ts) {
 function pull_(u, d) {
   var ts = ts_(), since = Number(d.since || 0);
   if (since && since === ts) return { ok: true, same: true, ts: ts };
-  var rs = reqs_().filter(function (x) { return x.ut > since && (u.role !== 'kadep' || x.owner === u.id); }).map(function (x) { return x.rec; });
+  var rs = reqs_().filter(function (x) { return x.ut > since && (since || !x.rec.deleted) && (u.role !== 'kadep' || x.owner === u.id); }).map(function (x) { return x.rec; });
   return { ok: true, ts: ts, me: pub_(u), users: users_().map(pub_), reqs: rs };
 }
 function ops_(u, d) {
@@ -118,7 +126,7 @@ function ops_(u, d) {
   (d.ops || []).forEach(function (op) {
     try {
       ts = bump_();
-      var r = op.t === 'submit' ? submit_(u, op, all, ts) : op.t === 'act' ? act_(u, op, all, ts) : { ok: false, error: 'Operasi tidak dikenal' };
+      var r = op.t === 'submit' ? submit_(u, op, all, ts) : op.t === 'act' ? act_(u, op, all, ts) : op.t === 'resubmit' ? resubmit_(u, op, all, ts) : op.t === 'hapus' ? hapus_(u, op, all, ts) : { ok: false, error: 'Operasi tidak dikenal' };
       res.push({ cid: op.cid || op.id, ok: r.ok, error: r.error });
     } catch (e) { res.push({ cid: op.cid || op.id, ok: false, error: String(e.message || e) }); }
   });
@@ -140,19 +148,49 @@ function submit_(u, op, all, ts) {
 }
 function act_(u, op, all, ts) {
   var x = all.filter(function (y) { return y.id === op.id; })[0];
-  if (!x) return { ok: false, error: 'Pengajuan tidak ditemukan' };
-  var r = x.rec, flow = FLOWS[r.type];
-  if (r.status !== 'proses') return { ok: false, error: 'Pengajuan sudah ' + r.status };
-  if (r.step !== Number(op.step) || flow[r.step][0] !== u.role) return { ok: false, error: 'Bukan giliran Anda atau sudah diproses orang lain' };
-  var now = new Date().toISOString(), note = String(op.note || '').slice(0, 1000);
-  if (op.kind === 'no') { if (!note) return { ok: false, error: 'Alasan penolakan wajib diisi' }; r.status = 'ditolak'; }
-  else {
-    if (u.role === 'pdd' && op.files) r.files = (r.files || []).concat(op.files.map(function (f) { f.hasil = true; return f; }));
-    if (flow[r.step][0] === 'ketua' && r.type !== 'media') { r.signed = true; r.signed_at = now; }
-    r.step++; if (r.step >= flow.length) r.status = 'selesai';
+  if (!x || x.rec.deleted) return { ok: false, error: 'Pengajuan tidak ditemukan' };
+  var r = x.rec, flow = FLOWS[r.type], now = new Date().toISOString(), note = String(op.note || '').slice(0, 1000), act;
+  function addFiles() { if (u.role === 'pdd' && op.files) r.files = (r.files || []).concat(op.files.map(function (f) { f.hasil = true; return f; })); }
+  if (op.kind === 'redo') {                                   // PDD membuat ulang desain setelah diminta revisi
+    if (r.status !== 'revisi' || !r.rev || r.rev.to !== 'pdd' || u.role !== 'pdd') return { ok: false, error: 'Bukan giliran Anda' };
+    addFiles(); r.step = r.rev.back; r.status = 'proses'; r.rev = null; act = 'Mengirim ulang hasil revisi';
+  } else {
+    if (r.status !== 'proses') return { ok: false, error: 'Pengajuan sudah ' + r.status };
+    if (r.step !== Number(op.step) || flow[r.step][0] !== u.role) return { ok: false, error: 'Bukan giliran Anda atau sudah diproses orang lain' };
+    if (op.kind === 'rev') {
+      if (!note) return { ok: false, error: 'Catatan revisi wajib diisi' };
+      var toPdd = r.type === 'media' && flow[r.step][0] === 'ketua';   // desain dikembalikan ke PDD, lainnya ke pengaju
+      r.status = 'revisi'; r.rev = { to: toPdd ? 'pdd' : 'kadep', from: u.role, back: toPdd ? r.step : 0 }; act = 'Meminta revisi';
+    } else if (op.kind === 'no') {
+      if (!note) return { ok: false, error: 'Alasan penolakan wajib diisi' }; r.status = 'ditolak'; act = 'Menolak';
+    } else {
+      addFiles(); act = flow[r.step][1];
+      if (flow[r.step][0] === 'ketua' && r.type !== 'media') { r.signed = true; r.signed_at = now; }
+      r.step++; if (r.step >= flow.length) r.status = 'selesai';
+    }
   }
-  r.history.push({ at: now, by: u.nama, role: u.role, act: op.kind === 'no' ? 'Menolak' : flow[op.step][1], note: note });
+  r.history.push({ at: now, by: u.nama, role: u.role, act: act, note: note });
   r.updated_at = now; r.ut = ts; save_(r, x.row, ts); return { ok: true };
+}
+function resubmit_(u, op, all, ts) {                           // pengaju memperbaiki dan mengajukan ulang
+  var x = all.filter(function (y) { return y.id === op.id; })[0], q = op.req || {};
+  if (!x || x.rec.deleted) return { ok: false, error: 'Pengajuan tidak ditemukan' };
+  var r = x.rec;
+  if (r.status !== 'revisi' || !r.rev || r.rev.to !== 'kadep' || r.created_by !== u.id) return { ok: false, error: 'Pengajuan tidak sedang menunggu revisi Anda' };
+  r.data = q.data || r.data; r.files = q.files || r.files; if (q.title) r.title = String(q.title).slice(0, 200);
+  r.step = r.rev.back; r.status = 'proses'; r.rev = null; r.signed = false; r.signed_at = null;
+  var now = new Date().toISOString(); r.history.push({ at: now, by: u.nama, role: u.role, act: 'Mengajukan ulang setelah revisi', note: String(op.note || '').slice(0, 1000) });
+  r.updated_at = now; r.ut = ts; save_(r, x.row, ts); return { ok: true };
+}
+function hapus_(u, op, all, ts) {                              // hanya Ketua Umum; berkas Drive ikut dihapus
+  if (u.role !== 'ketua') return { ok: false, error: 'Hanya Ketua Umum yang boleh menghapus' };
+  (op.ids || []).slice(0, 200).forEach(function (id) {
+    var x = all.filter(function (y) { return y.id === id; })[0];
+    if (!x || x.rec.deleted) return;
+    (x.rec.files || []).forEach(function (f) { for (var i = 0; i < Number(f.n || 0) && i < 40; i++) { var it = folder_().getFilesByName(safe_(f.fid) + '.' + i); while (it.hasNext()) it.next().setTrashed(true); } });
+    var tomb = { id: id, deleted: true, created_by: x.rec.created_by, ut: ts }; save_(tomb, x.row, ts); x.rec = tomb; x.ut = ts;
+  });
+  return { ok: true };
 }
 
 /* ===== Berkas di Google Drive (dipecah per bagian) ===== */

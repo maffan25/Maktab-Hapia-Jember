@@ -51,20 +51,23 @@ function merge(r){
  if(r.same)return;
  const prev=DB.me?.role;DB.me=r.me;DB.users=r.users;
  const queued=new Set(DB.out.map(o=>o.cid||o.id)),m=new Map(DB.reqs.map(x=>[x.id,x]));
- r.reqs.forEach(x=>{if(!queued.has(x.id))m.set(x.id,x)});      // server menang, kecuali perubahan lokal masih antre
+ r.reqs.forEach(x=>{if(x.deleted)m.delete(x.id);else if(!queued.has(x.id))m.set(x.id,x)});      // server menang, kecuali perubahan lokal masih antre
  DB.reqs=[...m.values()];DB.ts=r.ts;persist();emit();
  if(prev&&prev!==r.me.role)pull(true);
 }
 export function optimistic(rec){const i=DB.reqs.findIndex(x=>x.id===rec.id);rec._p=1;i<0?DB.reqs.push(rec):DB.reqs[i]=rec;persist();emit()}
+export function removeLocal(ids){DB.reqs=DB.reqs.filter(x=>!ids.includes(x.id));persist();emit()}
+export async function delUser(id){const r=await api({aksi:'hapususer',id});if(!r.ok)return r.error==='izin'?'Hanya Ketua Umum yang boleh menghapus akun.':'Gagal menghapus akun.';await pull();return ''}
 export function queue(op){DB.out.push(op);persist();setSt('wait');clearTimeout(timer);timer=setTimeout(flush,800)}
 
 /* ---------- kirim dan ambil ---------- */
+const kicked=()=>{DB=EMPTY();persist();alert('Akun Anda sudah dihapus atau PIN berubah. Silakan masuk kembali.');location.reload()};
 export async function flush(){
  if(busy||!DB.cred)return;if(!DB.out.length)return pull();
  if(!navigator.onLine)return setSt('off');
  busy=true;setSt('busy');
  try{const sent=DB.out.slice(),r=await api({aksi:'ops',ops:sent});
-  if(!r.ok){setSt(r.error==='kode'?'kode':r.error==='akun'?'akun':'err');busy=false;return}
+  if(!r.ok){if(r.error==='akun')return kicked();setSt(r.error==='kode'?'kode':'err');busy=false;return}
   DB.out=DB.out.filter(o=>!sent.includes(o));
   const bad=r.res.filter(x=>!x.ok);bad.forEach(x=>{DB.reqs=DB.reqs.filter(q=>!(q.id===x.cid&&q._p&&q.history.length===1))});
   persist();busy=false;
@@ -75,7 +78,7 @@ export async function flush(){
 export async function pull(full=false){
  if(!DB.cred||busy&&!full)return;
  try{const r=await api({aksi:'pull',since:full?0:DB.ts});
-  if(!r.ok){setSt(r.error==='kode'?'kode':r.error==='akun'?'akun':'err');return}
+  if(!r.ok){if(r.error==='akun')return kicked();setSt(r.error==='kode'?'kode':'err');return}
   if(full){const keep=new Set(DB.out.map(o=>o.cid||o.id));DB.reqs=DB.reqs.filter(x=>keep.has(x.id))}
   merge(r);setSt('ok');
  }catch{setSt(navigator.onLine?'err':'off')}

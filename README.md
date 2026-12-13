@@ -18,3 +18,9 @@ Opsional: isi `ENDPOINT` di `config.js` agar URL tidak perlu ditempel di tiap pe
 - Server (Apps Script) memvalidasi giliran peran, memberi nomor surat berurutan, dan menyimpan ke sheet `Reqs`, `Users`, dan folder Drive "HAPIA Office Berkas".
 - Kepala Departemen hanya menerima pengajuannya sendiri; peran lain menerima semua.
 - Jika `FLOWS` di `Code.gs` diubah, ubah juga `FLOWS` di `app.js`.
+
+## Revisi, hapus, dan cetak
+- Pemegang pengajuan (Sekretaris, Bendahara, Pembina, Ketua Umum) bisa **Minta revisi** dengan catatan. Pengajuan kembali ke pengaju untuk diperbaiki dan diajukan ulang dari awal. Khusus desain PDD yang diminta revisi oleh Ketua Umum, desain kembali ke PDD, dibuat ulang, lalu langsung ke Ketua Umum lagi.
+- Ketua Umum bisa menghapus pengajuan (satu per satu atau "Bersihkan riwayat") dan menghapus akun pengurus di menu Pengguna.
+- Tombol PDF otomatis mengecilkan dokumen (minimal 72%) agar muat satu halaman A4; bila tetap tidak muat, dicetak dua halaman.
+- Setelah mengganti `Code.gs`, buat Deployment baru versi terbaru.
